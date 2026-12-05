@@ -147,6 +147,10 @@ fn save_config(c: &AppConfig) {
 struct PiProc {
     stdin: Mutex<ChildStdin>,
     child: Mutex<Child>,
+    // Why the child died (stderr tail), set by the stderr watcher on
+    // EOF. Surfaced in pi_send errors so a dead proc explains itself
+    // instead of just "pi exited" (stderr used to be Stdio::null).
+    exit_note: Arc<Mutex<Option<String>>>,
 }
 
 struct AppState {
@@ -341,7 +345,7 @@ impl AppState {
         .current_dir(&cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     // Single bundled prompt (shared core, both hosts): capability primer +
     // formatting guide, one flag. Grandchild subagents don't inherit CLI
     // flags, so the effective text also rides the env down for pi-jobs
@@ -371,6 +375,8 @@ impl AppState {
     let mut child = cmd.spawn().map_err(|e| format!("failed to spawn pi binary '{bin}': {e}"))?;
     let stdin = child.stdin.take().ok_or("no stdin")?;
     let stdout = child.stdout.take().ok_or("no stdout")?;
+    let stderr = child.stderr.take().ok_or("no stderr")?;
+    let exit_note: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
     // Forward every stdout JSONL record tagged with its session key, so
     // each window renders only its currently viewed session. Records flow
@@ -395,6 +401,41 @@ impl AppState {
             this.on_record(&cwd2, &tag2, &key2, record);
         }
     });
+    // Watch stderr: on EOF the child is gone. Keep the tail so the next
+    // pi_send on this key reports WHY it died, not just "pi exited".
+    // (Normal pi startup can log warnings here; the note is only set at
+    // EOF, i.e. only when the proc actually died.)
+    let exit_note_w = Arc::clone(&exit_note);
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stderr);
+        let mut tail: Vec<String> = Vec::new();
+        for line in reader.lines() {
+            let line = match line {
+                Ok(l) => l,
+                Err(_) => break,
+            };
+            if line.len() > 500 {
+                tail.push(format!("{}…", &line[..500]));
+            } else {
+                tail.push(line);
+            }
+            if tail.len() > 20 {
+                tail.remove(0);
+            }
+        }
+        let mut note = String::from("exited");
+        if !tail.is_empty() {
+            note.push_str("; stderr: ");
+            note.push_str(&tail.join(" | "));
+        }
+        if note.len() > 900 {
+            note.truncate(900);
+            note.push('…');
+        }
+        if let Ok(mut n) = exit_note_w.lock() {
+            *n = Some(note);
+        }
+    });
 
     let mut procs = self.procs.lock().map_err(|e| e.to_string())?;
     procs.insert(
@@ -402,6 +443,7 @@ impl AppState {
         PiProc {
             stdin: Mutex::new(stdin),
             child: Mutex::new(child),
+            exit_note,
         },
     );
     drop(procs);
@@ -445,7 +487,15 @@ impl AppState {
     let procs = self.procs.lock().map_err(|e| e.to_string())?;
     let p = procs.get(&proc_key(&tag, &key)).ok_or("no pi running for this session (call pi_ensure)")?;
     if !proc_alive(p) {
-        return Err("pi exited (call pi_ensure)".into());
+        let detail = p
+            .exit_note
+            .lock()
+            .map(|n| n.clone().unwrap_or_default())
+            .unwrap_or_default();
+        if detail.is_empty() {
+            return Err("pi exited (call pi_ensure)".into());
+        }
+        return Err(format!("pi {detail} (call pi_ensure)"));
     }
     let mut line = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
     line.push('\n');
@@ -610,8 +660,22 @@ fn read_session_windows(p: &PathBuf) -> Option<(String, String, String)> {
     Some((header, preview_win, String::from_utf8_lossy(&tail).into_owned()))
 }
 
+static SESSION_CACHE: std::sync::OnceLock<Mutex<HashMap<PathBuf, (u128, u64, SessionInfo)>>> =
+    std::sync::OnceLock::new();
+
+fn session_cache() -> &'static Mutex<HashMap<PathBuf, (u128, u64, SessionInfo)>> {
+    SESSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn invalidate_session_cache(p: &PathBuf) {
+    if let Ok(mut cache) = session_cache().lock() {
+        cache.remove(p);
+    }
+}
+
 /// List session files (newest first), optionally filtered to one cwd.
-/// Reads only the header line + small windows per file. KISS: no index DB.
+/// Uses an in-memory (mtime_ns, len) cache so unchanged files require
+/// zero disk reads after the first stat.
 #[tauri::command]
 fn list_sessions(cwd_filter: Option<String>, session_root: Option<String>) -> Result<Vec<SessionInfo>, String> {
     let root = session_root.unwrap_or_else(session_root_default);
@@ -631,6 +695,30 @@ fn list_sessions(cwd_filter: Option<String>, session_root: Option<String>) -> Re
             if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
                 continue;
             }
+            let meta = f.metadata().ok();
+            let file_len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let mtime_sys = meta.as_ref().and_then(|m| m.modified().ok());
+            let mtime_ns = mtime_sys
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+
+            if mtime_ns > 0 {
+                if let Ok(cache) = session_cache().lock() {
+                    if let Some((c_mtime, c_len, c_info)) = cache.get(&p) {
+                        if *c_mtime == mtime_ns && *c_len == file_len {
+                            if let Some(ref want) = cwd_filter {
+                                if !want.is_empty() && &c_info.cwd != want {
+                                    continue;
+                                }
+                            }
+                            out.push(c_info.clone());
+                            continue;
+                        }
+                    }
+                }
+            }
+
             // Bounded windows (see read_session_windows): a sidebar row
             // must never load a whole multi-MB transcript.
             let (header, preview_win, tail_win) = match read_session_windows(&p) {
@@ -642,11 +730,6 @@ fn list_sessions(cwd_filter: Option<String>, session_root: Option<String>) -> Re
                 Err(_) => continue,
             };
             let cwd = head.get("cwd").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            if let Some(ref want) = cwd_filter {
-                if !want.is_empty() && &cwd != want {
-                    continue;
-                }
-            }
             let id = head.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let timestamp = head.get("timestamp").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let name = scan_name(&tail_win);
@@ -654,21 +737,30 @@ fn list_sessions(cwd_filter: Option<String>, session_root: Option<String>) -> Re
             // Last activity = file mtime: every message (mine or agent's)
             // appends, so a reply in an old session bumps it to the top.
             // Falls back to creation time when the clock can't be read.
-            let updated = f.metadata()
-                .ok()
-                .and_then(|m| m.modified().ok())
+            let updated = mtime_sys
                 .map(|t| chrono::DateTime::<chrono::Utc>::from(t).format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| timestamp.clone());
-            out.push(SessionInfo {
+            let info = SessionInfo {
                 path: p.to_string_lossy().into_owned(),
                 id,
                 timestamp,
                 updated,
-                cwd,
+                cwd: cwd.clone(),
                 name,
                 preview,
-            });
+            };
+            if mtime_ns > 0 {
+                if let Ok(mut cache) = session_cache().lock() {
+                    cache.insert(p.clone(), (mtime_ns, file_len, info.clone()));
+                }
+            }
+            if let Some(ref want) = cwd_filter {
+                if !want.is_empty() && &cwd != want {
+                    continue;
+                }
+            }
+            out.push(info);
         }
     }
     out.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| b.timestamp.cmp(&a.timestamp)));
@@ -909,6 +1001,8 @@ fn delete_session(path: String, session_root: Option<String>) -> Result<(), Stri
     if !canonical.starts_with(&canonical_root) {
         return Err("refusing to delete outside session dir".into());
     }
+    invalidate_session_cache(&p);
+    invalidate_session_cache(&canonical);
     fs::remove_file(&canonical).map_err(|e| e.to_string())
 }
 
@@ -962,6 +1056,8 @@ fn rename_session(path: String, name: String, session_root: Option<String>) -> R
         .open(&canonical)
         .map_err(|e| e.to_string())?;
     writeln!(f, "{entry}").map_err(|e| e.to_string())?;
+    invalidate_session_cache(&p);
+    invalidate_session_cache(&canonical);
     Ok(())
 }
 
@@ -1004,19 +1100,20 @@ fn read_session_messages(path: String, session_root: Option<String>, max_bytes: 
     // would wipe the panels on every revisit of a long session.
     // The file read + parse stays server-side (fast even at multi-MB);
     // only the requested window crosses IPC and reaches the renderer.
-    let mut messages: Vec<(serde_json::Value, bool)> = vec![];
+    let mut messages: Vec<(serde_json::Value, bool, usize)> = vec![];
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
+        let raw_len = line.len();
         let v: serde_json::Value = match serde_json::from_str(line) {
             Ok(v) => v,
             Err(_) => continue, // torn line from a concurrent writer: skip
         };
         if v.get("type").and_then(|t| t.as_str()) == Some("message") {
             if let Some(m) = v.get("message").cloned() {
-                messages.push((m, false));
+                messages.push((m, false, raw_len));
             }
         } else if v.get("type").and_then(|t| t.as_str()) == Some("custom_message") {
             // Custom messages (spawn cards/notes): shape them like live
@@ -1030,7 +1127,7 @@ fn read_session_messages(path: String, session_root: Option<String>, max_bytes: 
                     m.insert(k.into(), val);
                 }
             }
-            messages.push((serde_json::Value::Object(m), true));
+            messages.push((serde_json::Value::Object(m), true, raw_len));
         }
     }
     let total = messages.len();
@@ -1058,8 +1155,8 @@ fn read_session_messages(path: String, session_root: Option<String>, max_bytes: 
     // Pass 1: newest-first budget walk over regulars; customs encountered
     // ride free under their own cap.
     while start > 0 {
-        let (m, is_custom) = &messages[start - 1];
-        let size = serde_json::to_string(m).map(|s| s.len()).unwrap_or(0);
+        let (_, is_custom, raw_size) = &messages[start - 1];
+        let size = *raw_size;
         let custom = *is_custom;
         if custom {
             if custom_acc + size <= CUSTOM_BUDGET {
@@ -1088,7 +1185,7 @@ fn read_session_messages(path: String, session_root: Option<String>, max_bytes: 
             if !messages[i].1 {
                 continue;
             }
-            let size = serde_json::to_string(&messages[i].0).map(|s| s.len()).unwrap_or(0);
+            let size = messages[i].2;
             if custom_acc + size <= CUSTOM_BUDGET {
                 custom_acc += size;
                 bytes += size;
@@ -1100,7 +1197,7 @@ fn read_session_messages(path: String, session_root: Option<String>, max_bytes: 
         .iter()
         .enumerate()
         .filter(|(i, _)| selected[*i])
-        .map(|(_, (m, _))| m.clone())
+        .map(|(_, (m, _, _))| m.clone())
         .collect();
     let has_more = start > 0;
     Ok(serde_json::json!({ "messages": window, "total": total, "has_more": has_more, "bytes": bytes }))

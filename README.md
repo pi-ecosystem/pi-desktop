@@ -14,7 +14,9 @@ Common prerequisites (all platforms): the [`pi` CLI](https://pi.dev)
 on PATH and Node.js 22+.
 
 ```bash
-pi install git:github.com/pi-ecosystem/pi-jobs   # background jobs + subagents (Agents/Processes panels)
+pi install git:github.com/pi-ecosystem/pi-jobs             # background jobs + subagents (Agents/Processes panels)
+pi install git:github.com/pi-ecosystem/pi-shadow-browser   # browser_* tools (fallback when fetch is blocked)
+pi install npm:pi-web-access                               # web_search / fetch_content (default web research)
 ```
 
 ```bash
@@ -163,12 +165,14 @@ windows stay hidden until a hotkey, unless `--toggle-quickbar` is passed).
   `~/.pi/agent/sessions` files (cwd in header, name in `session_info`).
 - No index DB, no reimplementation: new/resume/switch/fork state all live in pi.
 - Extensions: [`pi-jobs`](https://github.com/pi-ecosystem/pi-jobs) provides
-  background jobs and subagents (Agents/Processes panels) — install it with
-  the `pi install` above; every desktop session picks it up from your pi
-  packages, same as
-  [`pi-shadow-browser`](https://github.com/pi-ecosystem/pi-shadow-browser).
-  Desktop never injects extensions itself (a second copy of the same
-  extension from a different path is a fatal tool conflict).
+  background jobs and subagents (Agents/Processes panels),
+  [`pi-web-access`](https://github.com/nicobailon/pi-web-access) provides
+  `web_search` / `fetch_content` (default web research), and
+  [`pi-shadow-browser`](https://github.com/pi-ecosystem/pi-shadow-browser)
+  provides `browser_*` (fallback when fetch is blocked) — install them with
+  the `pi install` lines above; every desktop session picks them up from your
+  pi packages. Desktop never injects extensions itself (a second copy of the
+  same extension from a different path is a fatal tool conflict).
 
 ## Layout
 

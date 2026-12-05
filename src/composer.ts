@@ -4,7 +4,12 @@
 // keep working on text exactly like before.
 import { EditorState } from "@codemirror/state";
 import {
+  Decoration,
+  DecorationSet,
   EditorView,
+  MatchDecorator,
+  ViewPlugin,
+  ViewUpdate,
   drawSelection,
   keymap as cmKeymap,
   placeholder as cmPlaceholder,
@@ -34,6 +39,81 @@ const appHighlight = HighlightStyle.define([
   { tag: tags.meta, color: "var(--dim)" },
 ]);
 
+// Bare https:// URLs are plain text to the markdown parser (no GFM
+// autolink pass), so paint them ourselves: blue + underline while typing.
+const bareUrlMatcher = new MatchDecorator({
+  regexp: /https?:\/\/[^\s<>\]"'`]*[^\s<>\]"'`,.;:!?)]/g,
+  decoration: Decoration.mark({
+    class: "cm-live-link",
+    attributes: { title: "⌘/Ctrl-click to open" },
+  }),
+});
+
+const liveLinks = ViewPlugin.fromClass(
+  class {
+    decorations: DecorationSet;
+    constructor(view: EditorView) {
+      this.decorations = bareUrlMatcher.createDeco(view);
+    }
+    update(u: ViewUpdate) {
+      this.decorations = bareUrlMatcher.updateDeco(u, this.decorations);
+    }
+  },
+  { decorations: (v) => v.decorations }
+);
+
+async function openExternal(url: string): Promise<void> {
+  try {
+    const { openUrl } = await import("@tauri-apps/plugin-opener");
+    await openUrl(url);
+    return;
+  } catch {
+    /* opener missing or refused: fall through to window.open */
+  }
+  try {
+    window.open(url, "_blank", "noopener");
+  } catch {
+    /* ignore */
+  }
+}
+
+// Shift-Enter is the composer newline (Enter sends). Inside a list item
+// it continues the list: next number / same bullet / fresh checkbox.
+// On an empty item it exits the list by clearing the marker.
+const listContinue: KeyBinding = {
+  key: "Shift-Enter",
+  run: (v) => {
+    const sel = v.state.selection.main;
+    if (!sel.empty) return false;
+    const line = v.state.doc.lineAt(sel.head);
+    const m = line.text.match(/^(\s*)([-*+]|\d+[.)])(\s+)(.*)$/);
+    if (!m) return false;
+    const [, indent, marker, gap, rest] = m;
+    const markerEnd = line.from + indent.length + marker.length;
+    if (rest.trim() === "" && sel.head >= markerEnd) {
+      v.dispatch({
+        changes: { from: line.from, to: line.to, insert: indent },
+        selection: { anchor: line.from + indent.length },
+      });
+      return true;
+    }
+    let next = marker;
+    const box = rest.match(/^\[([ xX])\]\s+/);
+    if (box) {
+      next = `${marker} [ ]`;
+    } else {
+      const num = marker.match(/^(\d+)([.)])$/);
+      if (num) next = `${parseInt(num[1], 10) + 1}${num[2]}`;
+    }
+    const insert = `\n${indent}${next}${box ? " " : gap}`;
+    v.dispatch({
+      changes: { from: sel.head, to: sel.head, insert },
+      selection: { anchor: sel.head + insert.length },
+    });
+    return true;
+  },
+};
+
 const appTheme = EditorView.theme({
   "&": { backgroundColor: "transparent" },
   ".cm-content": {
@@ -49,6 +129,11 @@ const appTheme = EditorView.theme({
   ".cm-selectionBackground": { backgroundColor: "rgba(122,162,247,0.35)" },
   "&.cm-focused .cm-selectionBackground": {
     backgroundColor: "rgba(122,162,247,0.35)",
+  },
+  ".cm-live-link": {
+    color: "#9ecbff",
+    textDecoration: "underline",
+    textUnderlineOffset: "2px",
   },
 });
 
@@ -72,8 +157,9 @@ export function mountComposer(
       cmPlaceholder("Ask anything — type / for commands"),
       markdown(),
       syntaxHighlighting(appHighlight),
+      liveLinks,
       appTheme,
-      cmKeymap.of([...extraKeys, ...defaultKeymap, ...historyKeymap]),
+      cmKeymap.of([listContinue, ...extraKeys, ...defaultKeymap, ...historyKeymap]),
       EditorView.updateListener.of((u) => {
         if (u.docChanged) {
           try {
@@ -84,6 +170,18 @@ export function mountComposer(
         }
       }),
       EditorView.domEventHandlers({
+        click(e) {
+          const t = (e.target as HTMLElement).closest?.(".cm-live-link");
+          if (t && (e.metaKey || e.ctrlKey)) {
+            const url = t.textContent ?? "";
+            if (/^https?:\/\//.test(url)) {
+              e.preventDefault();
+              void openExternal(url);
+              return true;
+            }
+          }
+          return false;
+        },
         paste(e) {
           const files = (e as ClipboardEvent).clipboardData?.files;
           if (files?.length) {

@@ -22,7 +22,6 @@ const inTauri = typeof window !== "undefined" && "__TAURI__" in window;
 //     wire time (needs setMediaBase(dir) for relative paths).
 // Raw <img>/<video> HTML is sanitized down to src+alt+size+playback attrs.
 import hljs from "highlight.js/lib/core";
-import { openuiPlaceholder, wireOpenUI } from "./openui";
 import bash from "highlight.js/lib/languages/bash";
 import c from "highlight.js/lib/languages/c";
 import cpp from "highlight.js/lib/languages/cpp";
@@ -703,12 +702,6 @@ function renderMdInner(src: string): string {
         i++;
       }
       i++; // skip closing fence
-      // OpenUI fence renders as a live widget, not code (see openui.ts).
-      const gl = (lang || "").toLowerCase();
-      if (gl === "openui" || gl === "openui-lang" || gl === "genui") {
-        out.push(openuiPlaceholder(buf.join("\n")));
-        continue;
-      }
       const known = lang && hljs.getLanguage(lang) ? lang : "plaintext";
       out.push(
         `<div class="codeblock"><div class="codehead"><span>${esc(lang || "code")}</span>` +
@@ -843,9 +836,6 @@ function renderMdInner(src: string): string {
 // click-to-open-full for images.
 export function wireCopy(container: HTMLElement): void {
   wireMedia(container);
-  // OpenUI widgets mount here (bundle lazy-loads on first fence).
-  // A bad spec must never break the transcript.
-  try { wireOpenUI(container); } catch { /* ignore */ }
   container.querySelectorAll<HTMLElement>("pre code[class*='language-']").forEach((c) => {
     if ((c as any)._hl) return;
     (c as any)._hl = true;

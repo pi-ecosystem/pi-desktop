@@ -31,7 +31,8 @@ for (const a of args) {
 // desktop can never disagree about which copy is loaded.
 const EXTENSIONS = [
   "git:github.com/pi-ecosystem/pi-jobs",             // background jobs + subagents (Agents/Processes panels)
-  "git:github.com/pi-ecosystem/pi-shadow-browser", // browser_* tools
+  "git:github.com/pi-ecosystem/pi-shadow-browser", // browser_* tools (fallback when fetch is blocked)
+  "npm:pi-web-access",                               // web_search / fetch_content (default web research)
 ];
 
 function run(cmd, cmdArgs, opts = {}) {

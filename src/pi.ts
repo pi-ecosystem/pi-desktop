@@ -219,8 +219,8 @@ export const pi = {
     call(cwd, { type: "steer", message }, 120_000, key),
   followUpMsg: (cwd: string, message: string, key?: string) =>
     call(cwd, { type: "follow_up", message }, 120_000, key),
-  clearQueue: (cwd: string): Promise<{ steering: string[]; followUp: string[] }> =>
-    call(cwd, { type: "clear_queue" }),
+  clearQueue: (cwd: string, key?: string): Promise<{ steering: string[]; followUp: string[] }> =>
+    call(cwd, { type: "clear_queue" }, 120_000, key),
   upload: (cwd: string, name: string, data: string): Promise<string> =>
     invoke("save_upload", { cwd, name, data }).then((r: any) => r.path as string),
 };

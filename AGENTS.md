@@ -16,7 +16,7 @@ Read this before starting/stopping anything. Two runtimes, same frontend.
 ## Build + install (all platforms)
 
 - Standard: `node scripts/install.mjs` — release build + app install +
-  owned pi extensions (`pi install` for pi-jobs/shadow-browser).
+  owned pi extensions (`pi install` for pi-jobs/shadow-browser/web-access).
   Flags: `--skip-build`, `--extensions-only`, `--skip-extensions`.
 - Manual (Linux): `npm run build && npx tauri build --bundles deb`, then copy
   `src-tauri/target/release/pi-desktop` to `~/.local/bin/pi-desktop-bin` plus
@@ -31,8 +31,8 @@ Read this before starting/stopping anything. Two runtimes, same frontend.
 - History reads are windowed (`read_session_messages`: byte budget + offset). Never load full transcripts.
 - Extensions: never `--extension` anything by default. pi dedupes an
   identical path but FATALS on the same tool from two different paths
-  (vendored copy + user install = dead child). Both pi-jobs and
-  shadow-browser load from the user's own pi packages; only an explicit
+  (vendored copy + user install = dead child). pi-jobs, shadow-browser,
+  and web-access all load from the user's own pi packages; only an explicit
   `PI_DESKTOP_JOBS_EXT` override is honored.
 
 ## Env overrides

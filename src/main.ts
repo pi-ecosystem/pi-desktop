@@ -97,25 +97,6 @@ function dropToBottom(): void {
 // Late media bytes extend the page under a pinned viewport (the #1
 // autoscroll miss: text pinned fine, then images landed below it).
 window.addEventListener("pi-media-settled", pin);
-// OpenUI round-trip (see openui.ts): widget actions (@ToAssistant,
-// form submits) come back as user messages. Mid-run they queue as
-// follow-ups; idle they send fresh.
-window.addEventListener("pi-genui-submit", (e) => {
-  try {
-    const ev: any = (e as CustomEvent).detail ?? {};
-    const msg = typeof ev.humanFriendlyMessage === "string" && ev.humanFriendlyMessage
-      ? ev.humanFriendlyMessage
-      : typeof ev.params?.message === "string" ? ev.params.message : JSON.stringify(ev.params ?? ev);
-    const extra = ev.formState && Object.keys(ev.formState).length
-      ? `\n[data] ${JSON.stringify(ev.formState)}` : "";
-    const text = `[ui action] ${msg}${extra}`;
-    if (streaming) void sendFollowUp(text);
-    else {
-      setComposerText(text);
-      void send();
-    }
-  } catch { /* ignore */ }
-});
 // Single-button Send<->Stop morph, ChatGPT-style. The separate #abortbtn
 // is hidden (see styles.css); the composer button does both jobs.
 function syncSendBtn() {
@@ -4157,10 +4138,22 @@ function renderQueued(): void {
 // clobber the new view (all backend calls carry the captured key).
 async function editQueued(text: string, kind: "steer" | "followUp"): Promise<void> {
   const qk = viewKey;
+  const qp = viewPath;
   const stillHere = () => viewKey === qk;
   let q: { steering: string[]; followUp: string[] };
+  // Send paths ensure() first so a dead proc self-heals; queue surgery
+  // must too, or any mid-run pi crash hard-fails the edit as "pi exited".
   try {
-    q = await pi.clearQueue(cwd);
+    await ensure(cwd, qk || undefined, qp);
+  } catch (e: any) {
+    if (stillHere()) {
+      $("msgs").appendChild(el("div", "msg sys", esc(`queue edit failed: ${e.message ?? e}`)));
+      pin();
+    }
+    return;
+  }
+  try {
+    q = await pi.clearQueue(cwd, qk || undefined);
   } catch (e: any) {
     if (stillHere()) {
       $("msgs").appendChild(el("div", "msg sys", esc(`queue edit failed: ${e.message ?? e}`)));
@@ -4227,10 +4220,22 @@ async function editQueued(text: string, kind: "steer" | "followUp"): Promise<voi
 // shape for queue surgery.)
 async function promoteQueued(text: string): Promise<void> {
   const qk = viewKey;
+  const qp = viewPath;
   const stillHere = () => viewKey === qk;
   let q: { steering: string[]; followUp: string[] };
+  // Same self-heal as editQueued: ensure first so a dead proc respawns
+  // (resuming this session) instead of failing the promote as "pi exited".
   try {
-    q = await pi.clearQueue(cwd);
+    await ensure(cwd, qk || undefined, qp);
+  } catch (e: any) {
+    if (stillHere()) {
+      $("msgs").appendChild(el("div", "msg sys", esc(`steer failed: ${e.message ?? e}`)));
+      pin();
+    }
+    return;
+  }
+  try {
+    q = await pi.clearQueue(cwd, qk || undefined);
   } catch (e: any) {
     if (stillHere()) {
       $("msgs").appendChild(el("div", "msg sys", esc(`steer failed: ${e.message ?? e}`)));
